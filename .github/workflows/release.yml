@@ -1,0 +1,131 @@
+# release —— 阶段 A2：Signed Tag 验签后自动发版
+#
+# 用法：复制到测试仓库的 .github/workflows/release.yml。
+#
+# 作用：推送版本 tag（v1.0.x / 1.0.x）时，先用钉死的 FROST 群公钥强制验证 tag 本身与它
+#       指向的 commit（两者都必须是群公钥签名，commit 要求 %G? == G，拒绝 web-flow /
+#       轻量 tag / 个人 key），
+#       全部通过后才调用 `gh release create` 发版。任何一步失败都不会产生 Release。
+name: release
+
+on:
+  push:
+    tags: ['v*', '[0-9]*']   # v1.0.x 或 1.0.x 均触发
+
+permissions:
+  contents: write
+
+env:
+  # ┌─ 必须替换 ──────────────────────────────────────────────────────────────────┐
+  # │ 与 verify-frost.yml 中逐字节相同的 2-of-3 群公钥：                              │
+  # │ 单行 `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<43 个 base64 字符>`，不带注释。     │
+  # │ 占位符未替换时必定失败（fail-closed），不会发版。                               │
+  # └────────────────────────────────────────────────────────────────────────────┘
+  FROST_GROUP_PUBKEY: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO2njJ/CwRyiCGXyjltoCc+Lyseiuh2vBZHAe0Z5HT3k"
+  # 可选：空壳账号邮箱。填写后额外强制 tagger / author / committer email 一致且时区 +0000。
+  EXPECTED_SHELL_EMAIL: "366819481+Frosttsorf@users.noreply.github.com"
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify signed tag and its commit against the pinned FROST group key
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$*"; exit 1; }
+
+          # ---- 1. 钉死的群公钥 -> 临时 allowed_signers ----
+          key_line="$(printf '%s' "${FROST_GROUP_PUBKEY:-}" | tr -d '\r')"
+          [[ "$key_line" != *$'\n'* ]] || die "FROST_GROUP_PUBKEY 必须是单行"
+          read -r key_type key_b64 _ <<<"$key_line" || true
+          [[ "${key_type:-}" == "ssh-ed25519" && "${key_b64:-}" =~ ^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]] \
+            || die "FROST_GROUP_PUBKEY 尚未替换为合法的 ssh-ed25519 群公钥"
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          printf '* namespaces="git" %s %s\n' "$key_type" "$key_b64" > "$work/allowed_signers"
+          printf '%s %s\n' "$key_type" "$key_b64" > "$work/frost.pub"
+          pinned_fp="$(ssh-keygen -lf "$work/frost.pub" | awk '{print $2}')"
+          [[ "$pinned_fp" == SHA256:* ]] || die "无法计算群公钥指纹"
+
+          git config --local gpg.format ssh
+          git config --local gpg.ssh.allowedSignersFile "$work/allowed_signers"
+          echo "pinned FROST group key: $pinned_fp"
+
+          # ---- 2. 取回真正的 annotated tag 对象 ----
+          # actions/checkout 可能把 tag 引用改写为直接指向 commit，这里强制重新抓取。
+          [[ -n "${TAG:-}" ]] || die "缺少 tag 名"
+          git fetch --force --no-tags origin "+refs/tags/${TAG}:refs/tags/${TAG}"
+          ref="refs/tags/${TAG}"
+          [[ "$(git cat-file -t "$ref")" == "tag" ]] \
+            || die "$TAG 是轻量 tag（没有签名对象），拒绝发版"
+          [[ "$(git for-each-ref --format='%(tag)' "$ref")" == "$TAG" ]] \
+            || die "tag 对象内的名字与引用名 $TAG 不一致（疑似旧签名 tag 被改名重放）"
+
+          # ---- 3. tag 强校验 ----
+          tn="$(git for-each-ref --format='%(taggername)' "$ref")"
+          te="$(git for-each-ref --format='%(taggeremail:trim)' "$ref")"
+          if [[ "${tn,,}" == "web-flow" || "${te,,}" == "noreply@github.com" ]]; then
+            die "$TAG: tagger 是 GitHub web-flow（$tn <$te>），拒绝"
+          fi
+          if ! git verify-tag --raw "$TAG" >"$work/raw" 2>&1; then
+            sed 's/^/    /' "$work/raw"
+            die "$TAG: git verify-tag 失败（未签名，或不是 FROST 群公钥的签名）"
+          fi
+          # git 的 %G? / %(signature:*) 只对 commit 生效（对 tag 恒为空），
+          # 因此 tag 用 verify-tag --raw 的 ssh-keygen 原始结论行逐字节比对：
+          # 必须是 namespace "git"、且签名公钥指纹等于钉死的群公钥。
+          good="Good \"git\" signature for * with ED25519 key $pinned_fp"
+          tr -d '\r' <"$work/raw" | grep -Fxq -- "$good" \
+            || { sed 's/^/    /' "$work/raw"; die "$TAG: tag 签名不是钉死的群公钥 $pinned_fp 的有效 git 签名"; }
+          if [[ -n "${EXPECTED_SHELL_EMAIL:-}" ]]; then
+            [[ "$te" == "$EXPECTED_SHELL_EMAIL" ]] \
+              || die "$TAG: tagger <$te> 与 EXPECTED_SHELL_EMAIL 不一致"
+            td="$(git for-each-ref --format='%(taggerdate:raw)' "$ref")"
+            [[ "${td##* }" == "+0000" ]] || die "$TAG: tagger 时区必须为 +0000（实际 ${td##* }）"
+          fi
+          echo "ok   tag    $TAG"
+
+          # ---- 4. tag 指向的 commit 强校验 ----
+          c="$(git rev-parse --verify "${ref}^{commit}")"
+          cn="$(git log -1 --format=%cn "$c")"
+          ce="$(git log -1 --format=%ce "$c")"
+          ae="$(git log -1 --format=%ae "$c")"
+          if [[ "${cn,,}" == "web-flow" || "${ce,,}" == "noreply@github.com" ]]; then
+            die "$c: committer 是 GitHub web-flow（$cn <$ce>），拒绝"
+          fi
+          if ! git verify-commit --raw "$c" >"$work/raw" 2>&1; then
+            sed 's/^/    /' "$work/raw"
+            die "$c: git verify-commit 失败（未签名，或不是 FROST 群公钥的签名）"
+          fi
+          grade="$(git log -1 --format='%G?' "$c")"
+          [[ "$grade" == "G" ]] || die "$c: 签名等级 %G? = '$grade'，必须为 G"
+          fp="$(git log -1 --format='%GF' "$c")"
+          [[ "$fp" == "$pinned_fp" ]] || die "$c: 签名公钥 $fp 不是钉死的群公钥 $pinned_fp"
+          if [[ -n "${EXPECTED_SHELL_EMAIL:-}" ]]; then
+            [[ "$ae" == "$EXPECTED_SHELL_EMAIL" && "$ce" == "$EXPECTED_SHELL_EMAIL" ]] \
+              || die "$c: author <$ae> / committer <$ce> 与 EXPECTED_SHELL_EMAIL 不一致"
+            ad="$(git log -1 --format=%ad --date=raw "$c")"
+            cd="$(git log -1 --format=%cd --date=raw "$c")"
+            [[ "${ad##* }" == "+0000" && "${cd##* }" == "+0000" ]] \
+              || die "$c: 时区必须为 +0000（author ${ad##* } / committer ${cd##* }）"
+          fi
+          echo "ok   commit $c"
+          echo "tag $TAG 与其 commit 均由 FROST 群公钥签名，允许发版"
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --verify-tag --generate-notes

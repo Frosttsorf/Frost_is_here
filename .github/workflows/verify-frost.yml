@@ -1,0 +1,154 @@
+# verify-frost —— 阶段 A2：钉死 FROST 群公钥的 Required Status Check
+#
+# 用法：复制到测试仓库的 .github/workflows/verify-frost.yml，
+#       并在 Branch Ruleset(main) 的 Required status checks 中添加 `verify-frost`。
+#
+# 作用：对本次 PR / Push 范围内的【每一个】commit 强校验——只有 2-of-3 FROST 群公钥
+#       签出的 SSHSIG(namespace="git") 才能通过；未签名、web-flow GPG 签名
+#       （网页编辑 / Contents API / Merge 按钮）、个人 SSH key 签名一律失败。
+#
+# 注意：`pull_request` 触发时 GitHub 使用 PR 自带的工作流文件，PR 可以改写本文件让检查
+#       变绿。残余风险与加固办法（改用 `pull_request_target`）见同目录 README.md 第 5 节。
+name: verify-frost
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # ┌─ 必须替换 ──────────────────────────────────────────────────────────────────┐
+  # │ 换成本群 DKG 导出的 2-of-3 群公钥（`gh-frost dkg finalize` 输出的 OpenSSH 公钥），│
+  # │ 单行、形如 `ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI<43 个 base64 字符>`。         │
+  # │ 不要带注释、不要换行、只能有这一把 key。占位符未替换时本检查必定失败（fail-closed）。│
+  # │ 必须与 release.yml 中的值逐字节相同。                                          │
+  # └────────────────────────────────────────────────────────────────────────────┘
+  FROST_GROUP_PUBKEY: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO2njJ/CwRyiCGXyjltoCc+Lyseiuh2vBZHAe0Z5HT3k"
+  # 可选：空壳账号邮箱（例如 102938+ghost-maintainer@users.noreply.github.com）。
+  # 填写后额外强制 author / committer email 与之逐字节一致，且时区必须为 +0000。
+  # 留空则跳过这两项。
+  EXPECTED_SHELL_EMAIL: "366819481+Frosttsorf@users.noreply.github.com"
+
+jobs:
+  verify-frost:
+    name: verify-frost
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          # PR 事件默认检出 GitHub 合成的 merge commit，这里改为检出 PR 的真实 head。
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Verify every commit against the pinned FROST group key
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          die() { echo "::error::$*"; exit 1; }
+
+          # ---- 1. 钉死的群公钥 -> 临时 allowed_signers ----
+          key_line="$(printf '%s' "${FROST_GROUP_PUBKEY:-}" | tr -d '\r')"
+          [[ "$key_line" != *$'\n'* ]] || die "FROST_GROUP_PUBKEY 必须是单行"
+          read -r key_type key_b64 _ <<<"$key_line" || true
+          [[ "${key_type:-}" == "ssh-ed25519" && "${key_b64:-}" =~ ^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$ ]] \
+            || die "FROST_GROUP_PUBKEY 尚未替换为合法的 ssh-ed25519 群公钥"
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          printf '* namespaces="git" %s %s\n' "$key_type" "$key_b64" > "$work/allowed_signers"
+          printf '%s %s\n' "$key_type" "$key_b64" > "$work/frost.pub"
+          pinned_fp="$(ssh-keygen -lf "$work/frost.pub" | awk '{print $2}')"
+          [[ "$pinned_fp" == SHA256:* ]] || die "无法计算群公钥指纹"
+
+          git config --local gpg.format ssh
+          git config --local gpg.ssh.allowedSignersFile "$work/allowed_signers"
+          echo "pinned FROST group key: $pinned_fp"
+
+          # ---- 2. 单个 commit 的强校验 ----
+          verify_commit() {
+            local c="$1" cn ce ae grade fp
+            cn="$(git log -1 --format=%cn "$c")"
+            ce="$(git log -1 --format=%ce "$c")"
+            ae="$(git log -1 --format=%ae "$c")"
+
+            if [[ "${cn,,}" == "web-flow" || "${ce,,}" == "noreply@github.com" ]]; then
+              echo "::error::$c: committer 是 GitHub web-flow（$cn <$ce>），拒绝"
+              return 1
+            fi
+            if ! git verify-commit --raw "$c" >"$work/raw" 2>&1; then
+              sed 's/^/    /' "$work/raw"
+              echo "::error::$c: git verify-commit 失败（未签名，或不是 FROST 群公钥的签名）"
+              return 1
+            fi
+            grade="$(git log -1 --format='%G?' "$c")"
+            if [[ "$grade" != "G" ]]; then
+              echo "::error::$c: 签名等级 %G? = '$grade'，必须为 G"
+              return 1
+            fi
+            fp="$(git log -1 --format='%GF' "$c")"
+            if [[ "$fp" != "$pinned_fp" ]]; then
+              echo "::error::$c: 签名公钥 $fp 不是钉死的群公钥 $pinned_fp"
+              return 1
+            fi
+            if [[ -n "${EXPECTED_SHELL_EMAIL:-}" ]]; then
+              if [[ "$ae" != "$EXPECTED_SHELL_EMAIL" || "$ce" != "$EXPECTED_SHELL_EMAIL" ]]; then
+                echo "::error::$c: author <$ae> / committer <$ce> 与 EXPECTED_SHELL_EMAIL 不一致"
+                return 1
+              fi
+              local ad cd
+              ad="$(git log -1 --format=%ad --date=raw "$c")"
+              cd="$(git log -1 --format=%cd --date=raw "$c")"
+              if [[ "${ad##* }" != "+0000" || "${cd##* }" != "+0000" ]]; then
+                echo "::error::$c: 时区必须为 +0000（author ${ad##* } / committer ${cd##* }）"
+                return 1
+              fi
+            fi
+            echo "ok   $c"
+            return 0
+          }
+
+          # ---- 3. 本次事件覆盖的 commit 范围 ----
+          zero="0000000000000000000000000000000000000000"
+          case "$EVENT_NAME" in
+            pull_request|pull_request_target)
+              git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || die "找不到 PR base $PR_BASE_SHA"
+              range=("${PR_BASE_SHA}..${PR_HEAD_SHA}")
+              ;;
+            push)
+              if [[ -z "${PUSH_BEFORE:-}" || "$PUSH_BEFORE" == "$zero" ]] \
+                 || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                # 新建分支 / 强推后旧 head 不可达：保守起见校验全部历史。
+                range=("$PUSH_AFTER")
+              else
+                range=("${PUSH_BEFORE}..${PUSH_AFTER}")
+              fi
+              ;;
+            *)
+              die "不支持的事件：$EVENT_NAME"
+              ;;
+          esac
+
+          mapfile -t commits < <(git rev-list --reverse "${range[@]}")
+          echo "event=$EVENT_NAME range=${range[*]} commits=${#commits[@]}"
+
+          bad=0
+          for c in "${commits[@]}"; do
+            verify_commit "$c" || bad=$((bad + 1))
+          done
+          if (( bad > 0 )); then
+            die "$bad / ${#commits[@]} 个 commit 未通过 FROST 群公钥校验"
+          fi
+          echo "全部 ${#commits[@]} 个 commit 均由 FROST 群公钥签名"
