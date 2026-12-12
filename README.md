@@ -1,1 +1,4 @@
 # core
+
+Nature's first green is gold,
+Her hardest hue to hold.
